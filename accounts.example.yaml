@@ -28,6 +28,12 @@ global:
   timeout_sec: 7200
   # 每日轮换触发时间（HH:MM，24 小时制；写入 systemd timer 的 OnCalendar）
   timer_time: "04:00"
+  # 轮换开跑前会先启动游戏检查「游戏已有新版本」更新弹窗；
+  # 命中则中止本轮并向 Server酱推送提醒。
+  # 通知地址**复用 src 自己的配置**：读取
+  #   <src_dir>/config/<src_profile>.json 的 Alas.Error.OnePushConfig
+  # （provider: serverchanturbo / serverchan），即与 src 报错通知同一地址，
+  # 无需在此另填 sendkey。src 端改了通知，这里自动跟随。
 
 # 账号列表：任意数量，顺序即轮换顺序（每天跑一轮，每账号一次）
 accounts:

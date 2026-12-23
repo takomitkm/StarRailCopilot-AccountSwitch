@@ -129,13 +129,21 @@ python3 init.py --install-webui-service
 ## 轮换逻辑（rotate.py）
 
 1. 读 `accounts.yaml`。
-2. **先确认现在是谁的号**：把游戏拉到前台（没开就 `am start`），然后**等到画面进入可识别状态**
+2. **先检查游戏是否需要更新**：启动游戏并等画面稳定，OCR 居中对话框识别
+   「游戏已有新版本，请点击下方按钮下载最新客户端…获得300星琼奖励」更新弹窗
+   （模糊匹配：与整段文案有 ≥5 个连续字对上即判命中，不要求整句一致，用设备端
+   tesseract）。命中则**中止整轮轮换**（不选号、不刷本），并向 **Server酱**
+   推送一条「星穹铁道需要更新」提醒；通知地址复用 src 自己的
+   `config/<profile>.json → Alas.Error.OnePushConfig`（`serverchanturbo`/`serverchan`），
+   即与 src 报错通知同一 sendkey，src 改了这里自动跟随。可单独试：
+   `python3 hsr_account.py check-update`。
+3. **确认现在是谁的号**：把游戏拉到前台（没开就 `am start`），然后**等到画面进入可识别状态**
    —— 登录页上选中的脱敏号，或游戏内左下角的 `UID:xxx`。如果停在「点击进入 / 开始游戏」启动页，
    启动页本身不显示账号，就**点进游戏读 UID**（这是不登出的前提下唯一能看到账号的地方）。
    识别不出来时记一条日志，退回第一个账号继续。
-3. 从识别到的账号开始，按列表顺序每个账号跑一轮：关 app → 启动该账号 `src_profile` 对应的进程 →
+4. 从识别到的账号开始，按列表顺序每个账号跑一轮：关 app → 启动该账号 `src_profile` 对应的进程 →
    监控日志（`Request human takeover` / `Close game during wait` 标记、无更新、进程退出）→ 杀进程。
-4. 每账号结束 `switch` 到下一账号（登出 → 选号 → 进游戏 → 校验 UID）；全部跑完退出（timer 次日再触发）。
+5. 每账号结束 `switch` 到下一账号（登出 → 选号 → 进游戏 → 校验 UID）；全部跑完退出（timer 次日再触发）。
 
 > 识别若需要点进游戏，会多一次游戏加载（约 1–2 分钟）；停在登录页时则无需进入即可识别。
 > 只想看当前画面状态、不点进游戏：`python3 hsr_account.py current --no-enter`。

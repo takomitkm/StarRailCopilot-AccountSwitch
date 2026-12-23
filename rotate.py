@@ -16,6 +16,8 @@ import json
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -65,6 +67,80 @@ def force_stop(serial: str, pkg: str) -> None:
     except Exception as exc:  # noqa: BLE001
         log(f"force-stop error: {exc}")
     time.sleep(2)
+
+
+def src_notify_targets(cfg: dict) -> list[str]:
+    """ServerChan send URLs, reusing src's own OnePushConfig (same address).
+
+    Reads each account's ``<src_dir>/config/<src_profile>.json`` ->
+    ``Alas.Error.OnePushConfig`` (a YAML blob: ``provider: serverchanturbo`` +
+    ``sctkey: sctpXXXX``). serverchan (sc.ftqq.com) and serverchanturbo
+    (sctapi.ftqq.com) both accept ``POST {base}{key}.send`` with title/desp.
+    Deduplicated; other providers are skipped with a log line.
+    """
+    g = cfg.get("global") or {}
+    src_dir = Path(g.get("src_dir") or "/home/user/Desktop/StarRailCopilot")
+    urls: list[str] = []
+    seen: set[str] = set()
+    for acc in cfg.get("accounts") or []:
+        if not isinstance(acc, dict):
+            continue
+        profile = str(acc.get("src_profile") or acc.get("name") or "")
+        if not profile:
+            continue
+        cj = src_dir / "config" / f"{profile}.json"
+        if not cj.exists():
+            log(f"notify: {cj} not found")
+            continue
+        try:
+            raw = json.loads(cj.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            log(f"notify: read {cj.name} failed: {exc}")
+            continue
+        block = (((raw.get("Alas") or {}).get("Error") or {}).get("OnePushConfig")) or ""
+        try:
+            import yaml
+            opts = yaml.safe_load(block) or {}
+        except Exception as exc:  # noqa: BLE001
+            log(f"notify: parse OnePushConfig in {cj.name} failed: {exc}")
+            continue
+        provider = str(opts.get("provider") or "").lower()
+        if provider == "serverchanturbo":
+            key = opts.get("sctkey")
+            base = "https://sctapi.ftqq.com/"
+        elif provider == "serverchan":
+            key = opts.get("sendkey") or opts.get("sctkey")
+            base = "https://sc.ftqq.com/"
+        else:
+            log(f"notify: {cj.name} provider='{provider}' (only serverchan* supported); skipped")
+            continue
+        if not key:
+            log(f"notify: {cj.name} provider={provider} but no sendkey; skipped")
+            continue
+        url = f"{base}{key}.send"
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+def send_notification(cfg: dict, title: str, desp: str) -> None:
+    """Fire-and-forget ServerChan push; errors are logged, never raised."""
+    targets = src_notify_targets(cfg)
+    if not targets:
+        log("notify: no ServerChan targets resolved; nothing sent")
+        return
+    body = urllib.parse.urlencode({"title": title, "desp": desp}).encode("utf-8")
+    for url in targets:
+        try:
+            req = urllib.request.Request(url, data=body,
+                                         headers={"User-Agent": "starrail-rotate/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                code = resp.getcode()
+                text = resp.read(400).decode("utf-8", "replace")
+            log(f"notify -> {url[:40]}… HTTP {code} {text[:120]}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"notify -> {url[:40]}… FAILED: {exc}")
 
 
 def hsr_cmd(*args: str, timeout: int = 600) -> dict:
@@ -191,6 +267,24 @@ def main() -> int:
     pkg = str(g.get("package") or "com.miHoYo.hkrpg")
 
     log("=== starrail-rotate start ===")
+
+    # Gate: before picking any account, launch the app and look for the
+    # "游戏已有新版本" update popup. If it's up, abort the whole rotation and
+    # push a ServerChan notice (same address src uses) — rotation cannot
+    # proceed until the client is updated by hand.
+    upd = hsr_cmd("check-update", timeout=300)
+    if upd.get("update"):
+        log("update popup detected -> abort rotation")
+        send_notification(
+            cfg,
+            "星穹铁道需要更新",
+            "轮换中止：游戏弹窗「游戏已有新版本，请点击下方按钮下载最新客户端"
+            "…获得300星琼奖励」。请先手动更新客户端后再跑轮换。\n"
+            f"设备 {serial}，时间 {datetime.now().isoformat(timespec='seconds')}",
+        )
+        return 1
+    log(f"update check: no popup (state={upd.get('state')})")
+
     matched, detail = current_account()
     log(f"current account: matched={matched} via={detail.get('via')} "
         f"state={detail.get('state')} uid={detail.get('uid')} "

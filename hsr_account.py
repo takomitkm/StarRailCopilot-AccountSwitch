@@ -11,6 +11,7 @@ Usage:
     python3 hsr_account.py switch <account-name> [--uid <uid>] [--config accounts.yaml]
     python3 hsr_account.py current [--config accounts.yaml]
     python3 hsr_account.py verify-save
+    python3 hsr_account.py check-update   # prints {"update": true/false, "state": ...}
 
     # `switch` launches the game and returns the detected in-game UID, which
     # init.py uses to backfill accounts.yaml.
@@ -49,9 +50,21 @@ REGION = {
     "row2": (500, 495, 710, 555),
     "start_button": (450, 380, 830, 570),
     "uid": (0, 680, 180, 720),
+    # 游戏更新弹窗：居中对话框（标题 + 正文 + 确认按钮）。
+    # 右缘避开 1140+ 的 launcher 右栏，左缘避开左侧边栏，专取中央文案。
+    "update": (250, 220, 1030, 560),
 }
 
 UID_RE = re.compile(r"UID\s*[:：]\s*(\d+)")
+
+# 「游戏已有新版本」更新弹窗的整段文案（原样，含标点）。检测时只取其中的
+# 汉字/数字/字母做归一化，再求与 OCR 文本的最长公共连续子串，>=5 字即判命中
+# （用户要求：不需整句匹配，5 个字以上对上即可）。
+UPDATE_TEXT = (
+    "游戏已有新版本,请点击下方按钮下载最新客户端。完成本次更新后登录游戏即可"
+    "获得300星琼奖励。确认"
+)
+UPDATE_MIN_RUN = 5
 
 
 class HsrError(RuntimeError):
@@ -261,8 +274,11 @@ def is_modal(img: Image.Image) -> bool:
 def is_launcher(img: Image.Image) -> bool:
     # The white "开始游戏" label on the space background is OCR-hostile; the
     # right-rail buttons are not. Title and modal share some rail labels, so
-    # exclude those states (and in-game, which carries a bottom-left UID).
-    if is_title(img) or is_modal(img) or is_confirm(img) or uid_of(img):
+    # exclude those states (and in-game, which carries a bottom-left UID). The
+    # update popup is modal over the launcher background and does not cover the
+    # right rail, so exclude it too — otherwise "更新" in the rail misreads as
+    # launcher while a download dialog is actually up.
+    if is_title(img) or is_modal(img) or is_confirm(img) or uid_of(img) or is_update_popup(img):
         return False
     rail = joined(ocr_rows(img, REGION["rail_wide"]))
     return any(word in rail for word in ("设置", "登出", "更新"))
@@ -272,6 +288,65 @@ def uid_of(img: Image.Image) -> str | None:
     text = joined(ocr_rows(img, REGION["uid"], psm=7, scale=4, contrast=2.0))
     m = UID_RE.search(text)
     return m.group(1) if m else None
+
+
+def _norm_cjk(s: str) -> str:
+    # Keep only CJK ideographs and alphanumerics; drop punctuation, spaces and
+    # OCR noise so the run comparison works on glyph content alone.
+    return "".join(ch for ch in s if ch.isalnum() or "一" <= ch <= "鿿")
+
+
+def longest_common_run(a: str, b: str) -> int:
+    # Longest common contiguous substring length (classic DP). Inputs are the
+    # normalised target caption and the normalised OCR text; both are short.
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for ch in a:
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if ch == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
+def update_run_len(ocr_text: str) -> int:
+    # Pure (no PIL / tesseract) matching core: longest normalised common run
+    # between the update caption and whatever OCR read. >= UPDATE_MIN_RUN => popup.
+    return longest_common_run(_norm_cjk(UPDATE_TEXT), _norm_cjk(ocr_text))
+
+
+def is_update_popup(img: Image.Image) -> bool:
+    # Update dialog: "游戏已有新版本…下载最新客户端…获得300星琼奖励…确认".
+    # Match loosely — a >=5-glyph common run against the caption is enough (the
+    # user asked not to require full-sentence OCR agreement).
+    return update_run_len(joined(ocr_rows(img, REGION["update"]))) >= UPDATE_MIN_RUN
+
+
+def check_update(timeout: float = 180, *, interval: float = 3.0) -> dict[str, Any]:
+    """Bring HSR to the foreground and look for the update popup.
+
+    Returns {"update": bool, "state": str, "time": iso}. Does not tap anything.
+    A popup may render only after the launcher finishes booting, so poll for it
+    until a known non-popup state appears or the budget runs out.
+    """
+    ensure_hsr_foreground()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        img = capture("check-update")
+        if is_update_popup(img):
+            return {"ok": True, "update": True, "state": "update",
+                    "time": datetime.now().isoformat(timespec="seconds")}
+        # If we already reached a state where no update popup can be sitting
+        # (logged in / login modal / launcher), stop early — the app is up to date.
+        if uid_of(img) or is_modal(img) or is_title(img) or is_confirm(img):
+            return {"ok": True, "update": False, "state": "no_update",
+                    "time": datetime.now().isoformat(timespec="seconds")}
+        time.sleep(interval)
+    return {"ok": True, "update": False, "state": "no_update_timeout",
+            "time": datetime.now().isoformat(timespec="seconds")}
 
 
 def wait_known_state(timeout: float = 300, *, interval: float = 2.0
@@ -297,6 +372,8 @@ def wait_known_state(timeout: float = 300, *, interval: float = 2.0
             return "modal", img, None
         if is_confirm(img):
             return "confirm", img, None
+        if is_update_popup(img):
+            return "update", img, None
         if is_launcher(img):
             return "launcher", img, None
         time.sleep(interval)
@@ -652,14 +729,14 @@ def find_account(accounts: list[dict[str, Any]], target: str) -> dict[str, Any] 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("cmd", choices=["probe", "switch", "current", "verify-save"])
+    ap.add_argument("cmd", choices=["probe", "switch", "current", "verify-save", "check-update"])
     ap.add_argument("target", nargs="?", help="account name (e.g. main) or masked identity")
     ap.add_argument("--uid", help="expected in-game UID (overrides accounts.yaml)")
     ap.add_argument("--accounts", help="masked=uid,masked=uid inline spec (legacy)")
     ap.add_argument("--no-enter", action="store_true",
                     help="current: only read the screen, never tap into the game")
     ap.add_argument("--timeout", type=float, default=None,
-                    help="current: seconds to wait for a readable screen (default 300)")
+                    help="current/check-update: seconds to wait (default 300/180)")
     ap.add_argument("--config", default=None, help="path to accounts.yaml (default: beside this script)")
     args = ap.parse_args()
     if args.cmd == "switch" and not args.target:
@@ -690,6 +767,11 @@ def main() -> int:
                     if account_masked(a) == out["matched"]:
                         out["account"] = a.get("name")
                         break
+        elif args.cmd == "check-update":
+            kwargs_u: dict[str, Any] = {}
+            if args.timeout:
+                kwargs_u["timeout"] = args.timeout
+            out = check_update(**kwargs_u)
         else:
             out = verify_save()
     except HsrError as exc:
