@@ -403,6 +403,36 @@ def select_account(target: str, *, attempts: int = 8) -> str:
     raise HsrError(f"selected_account_mismatch_after_{attempts}_attempts")
 
 
+def boot_forensics(tag: str) -> None:
+    """boot_into_game 阶段超时取证: 保存超时帧 + 窗口焦点 + 前台 activity。
+
+    超时帧由 capture(tag) 自动落盘到 DEBUG_DIR; 这里补窗口级信息,
+    用于判断「游戏窗口是否在前台」— 12-06 失败的直接证据是
+    ComboSDKActivity/SdkActivity 持续 no window focus, 而当时手机前台
+    是 Launcher/其他应用。
+    """
+    try:
+        capture("boot_fail_" + tag)
+    except Exception as exc:  # noqa: BLE001
+        print(f"boot_fail capture error: {exc}", file=sys.stderr)
+    try:
+        out = adb("shell", "dumpsys", "window").stdout.decode("utf-8", "replace")
+        focus = [l for l in out.splitlines() if "mCurrentFocus" in l or "mFocusedApp" in l]
+        if focus:
+            (DEBUG_DIR / f"boot_fail_{tag}.txt").write_text(
+                "\n".join(focus) + "\n", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        print(f"boot_fail window dump error: {exc}", file=sys.stderr)
+    try:
+        out = adb("shell", "dumpsys", "activity", "activities").stdout.decode("utf-8", "replace")
+        resumed = [l for l in out.splitlines() if "mResumedActivity" in l or "ResumedActivity" in l]
+        if resumed:
+            (DEBUG_DIR / f"boot_fail_{tag}_activity.txt").write_text(
+                "\n".join(resumed) + "\n", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        print(f"boot_fail activity dump error: {exc}", file=sys.stderr)
+
+
 def boot_into_game() -> str:
     """Walk from the launcher / title screen into the game; return the in-game UID.
 
@@ -410,24 +440,34 @@ def boot_into_game() -> str:
     (which has to get in-game to see who is logged in — the launcher never
     shows the account).
     """
-    wait_until(lambda im: is_launcher(im) or is_title(im), 120, "launcher")
+    try:
+        wait_until(lambda im: is_launcher(im) or is_title(im), 120, "launcher")
+    except HsrError:
+        boot_forensics("launcher")
+        raise
     # The "点击进入" strip renders slightly after the launcher rail. Give it a
     # moment; if it never appears this is the "开始游戏" launcher form instead.
     try:
         wait_until(is_title, 30, "title_strip")
     except HsrError:
+        boot_forensics("title_strip")
         # "开始游戏" form: tapping it boots the session and usually lands on a
         # "点击进入" form that needs one more tap before the game really starts.
         tap((640, 512))
         try:
             wait_until(is_title, 60, "title_strip_after_start")
         except HsrError:
+            boot_forensics("title_strip_after_start")
             pass
         else:
             tap((640, 665))
     else:
         tap((640, 665))
-    uid, _ = wait_until(uid_of, 240, "in_game_uid")
+    try:
+        uid, _ = wait_until(uid_of, 240, "in_game_uid")
+    except HsrError:
+        boot_forensics("in_game_uid")
+        raise
     return uid
 
 
